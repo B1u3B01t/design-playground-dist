@@ -1,0 +1,23 @@
+{
+  "name": "design-playground",
+  "version": "1.0.0",
+  "description": "Install the design-playground into your Next.js app — drag components onto a canvas and generate AI-powered variations.",
+  "keywords": ["nextjs", "design", "playground", "components", "ai", "react-flow", "ui"],
+  "author": "B1u3B01t",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/B1u3B01t/design-playground.git"
+  },
+  "homepage": "https://github.com/B1u3B01t/design-playground",
+  "bin": {
+    "design-playground": "./bin/cli.js"
+  },
+  "files": [
+    "bin/cli.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
