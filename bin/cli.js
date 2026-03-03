@@ -15,7 +15,7 @@ const TARBALL_URL =
 const EXTRACTED_DIR = 'design-playground-master';
 
 // Files/dirs from the repo root to skip when copying into app/playground/
-const SKIP = new Set(['.git', '.gitignore', 'docs', 'examples', '.claude', 'SETUP.md']);
+const SKIP = new Set(['.git', '.claude']);
 
 // ─── Colors ───────────────────────────────────────────────────────────────────
 
