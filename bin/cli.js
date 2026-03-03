@@ -176,6 +176,7 @@ async function main() {
   console.log(`  ${c.green}${c.bold}✓ Design Playground installed!${c.reset}`);
   log.dim('Start your dev server and visit /playground');
   console.log();
+  process.exit(0);
 }
 
 main().catch((err) => {
