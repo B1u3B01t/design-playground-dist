@@ -12,9 +12,15 @@ npx design-playground@latest
 
 This will:
 
-1. Download the latest playground from GitHub
+1. Download the latest playground from GitHub (default `master` branch)
 2. Copy it into your `app/playground/` (or `src/app/playground/`) directory
 3. Automatically install all required npm dependencies
+
+To install from a different branch (e.g. experimental or preview builds), pass the `-beta` flag to enable interactive branch selection:
+
+```bash
+npx design-playground@latest -beta
+```
 
 Then start your dev server and visit **`/playground`**.
 
