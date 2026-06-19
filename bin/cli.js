@@ -12,7 +12,10 @@ const { execSync, spawnSync } = require('child_process');
 
 const REPO           = 'B1u3B01t/design-playground';
 const DEFAULT_BRANCH = 'master';
-const PICK_BRANCH    = process.argv.slice(2).includes('-beta');
+const VERSION_FILE   = '.design-playground-version';
+const CLI_ARGS       = process.argv.slice(2);
+const PICK_BRANCH    = CLI_ARGS.includes('-beta');
+const UPDATE_MODE    = CLI_ARGS.includes('--update');
 
 function tarballUrl(branch) {
   return `https://github.com/${REPO}/archive/refs/heads/${branch}.tar.gz`;
@@ -23,6 +26,21 @@ function extractedDir(branch) {
 
 // Files/dirs from the repo root to skip when copying into app/playground/
 const SKIP = new Set(['.git', '.claude']);
+
+// Files and dirs inside app/playground/ that should be preserved on upgrade
+const PRESERVE_FILES = [
+  'registry.tsx',
+  'discovery.json',
+  path.join('iterations', 'index.ts'),
+  path.join('iterations', 'tree.json'),
+];
+
+const PRESERVE_GLOBS = {
+  iterations: (f) => f.includes('.iteration-') && f.endsWith('.tsx'),
+  data: (f) => f.endsWith('.mockData.ts'),
+};
+
+const PRESERVE_DIRS = [path.join('iterations', 'iterations-images')];
 
 // ─── Colors ───────────────────────────────────────────────────────────────────
 
@@ -107,6 +125,63 @@ function download(url, dest) {
 
     get(url);
   });
+}
+
+/**
+ * Fetch the HEAD commit SHA for a branch via the GitHub API.
+ */
+function fetchBranchHeadSha(branch) {
+  return new Promise((resolve, reject) => {
+    const url = `https://api.github.com/repos/${REPO}/commits/${encodeURIComponent(branch)}`;
+    https
+      .get(url, { headers: { 'User-Agent': 'design-playground-cli' } }, (res) => {
+        let data = '';
+        res.on('data', (chunk) => (data += chunk));
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            return reject(new Error(`HTTP ${res.statusCode} — could not fetch branch HEAD`));
+          }
+          try {
+            const parsed = JSON.parse(data);
+            if (!parsed.sha) return reject(new Error('Invalid GitHub response — missing sha'));
+            resolve(parsed.sha);
+          } catch {
+            reject(new Error('Invalid GitHub response — could not parse branch HEAD'));
+          }
+        });
+      })
+      .on('error', reject);
+  });
+}
+
+/**
+ * Write the installed version sidecar (branch + commit SHA).
+ */
+function writeVersionSidecar(targetDir, branch, sha) {
+  const payload = JSON.stringify({ branch, sha }, null, 2) + '\n';
+  fs.writeFileSync(path.join(targetDir, VERSION_FILE), payload, 'utf8');
+}
+
+/**
+ * Copy extracted playground source into a destination directory.
+ */
+function copyPlaygroundSource(srcDir, destDir) {
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const item of fs.readdirSync(srcDir)) {
+    if (SKIP.has(item)) continue;
+    fs.cpSync(path.join(srcDir, item), path.join(destDir, item), { recursive: true });
+  }
+}
+
+/**
+ * Replace targetDir with stagedDir (target is removed only once staging is ready).
+ */
+function swapTargetDir(stagedDir, targetDir) {
+  if (fs.existsSync(targetDir)) {
+    fs.rmSync(targetDir, { recursive: true, force: true });
+  }
+  fs.mkdirSync(path.dirname(targetDir), { recursive: true });
+  fs.cpSync(stagedDir, targetDir, { recursive: true });
 }
 
 /**
@@ -198,6 +273,144 @@ function selectBranchArrow(branches) {
   });
 }
 
+/**
+ * Generic arrow-key menu selector.
+ * options: [{ label, value }]
+ * ↑ ↓ to move, Enter to confirm, Ctrl+C to abort.
+ * Caller is responsible for checking process.stdin.isTTY before using.
+ */
+function selectMenuArrow(options) {
+  return new Promise((resolve) => {
+    if (!process.stdin.isTTY) {
+      return resolve(options[0].value);
+    }
+
+    let selected = 0;
+
+    function renderList(isFirst) {
+      if (!isFirst) {
+        process.stdout.write(`\x1b[${options.length}A`);
+      }
+      options.forEach((opt, i) => {
+        const active  = i === selected;
+        const pointer = active ? `${c.cyan}❯${c.reset}` : ' ';
+        const label   = active ? `${c.cyan}${c.bold}${opt.label}${c.reset}` : opt.label;
+        process.stdout.write(`\r\x1b[K  ${pointer} ${label}\n`);
+      });
+    }
+
+    process.stdout.write(
+      `  ${c.bold}? What would you like to do?${c.reset}  ${c.dim}↑ ↓ navigate  enter to confirm${c.reset}\n\n`
+    );
+    renderList(true);
+
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.setEncoding('utf8');
+
+    process.stdin.on('data', function handler(key) {
+      if (key === '\r' || key === '\n') {
+        process.stdin.setRawMode(false);
+        process.stdin.pause();
+        process.stdin.removeListener('data', handler);
+        process.stdout.write('\n');
+        resolve(options[selected].value);
+      } else if (key === '\x1b[A' && selected > 0) {
+        selected--;
+        renderList(false);
+      } else if (key === '\x1b[B' && selected < options.length - 1) {
+        selected++;
+        renderList(false);
+      } else if (key === '\x03') {
+        process.stdin.setRawMode(false);
+        process.stdout.write('\n');
+        process.exit(0);
+      }
+    });
+  });
+}
+
+/**
+ * Backup user-generated files from targetDir into a temporary directory.
+ * Returns the backup directory path (or null if nothing was backed up).
+ */
+function backupUserFiles(targetDir) {
+  const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'design-playground-backup-'));
+  const backedUp = [];
+
+  // Individual files
+  for (const rel of PRESERVE_FILES) {
+    const src = path.join(targetDir, rel);
+    if (fs.existsSync(src)) {
+      const dest = path.join(backupDir, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.cpSync(src, dest, { recursive: false });
+      backedUp.push(rel);
+    }
+  }
+
+  // Pattern-based files in specific dirs
+  for (const [dirName, predicate] of Object.entries(PRESERVE_GLOBS)) {
+    const dirPath = path.join(targetDir, dirName);
+    if (fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory()) {
+      for (const file of fs.readdirSync(dirPath)) {
+        if (!predicate(file)) continue;
+        const rel = path.join(dirName, file);
+        const src = path.join(targetDir, rel);
+        const dest = path.join(backupDir, rel);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.cpSync(src, dest, { recursive: false });
+        backedUp.push(rel);
+      }
+    }
+  }
+
+  // Whole directories
+  for (const relDir of PRESERVE_DIRS) {
+    const srcDir = path.join(targetDir, relDir);
+    if (fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory()) {
+      const destDir = path.join(backupDir, relDir);
+      fs.mkdirSync(path.dirname(destDir), { recursive: true });
+      fs.cpSync(srcDir, destDir, { recursive: true });
+      backedUp.push(`${relDir}/`);
+    }
+  }
+
+  if (backedUp.length === 0) {
+    // Nothing to back up; clean up directory and return null
+    fs.rmSync(backupDir, { recursive: true, force: true });
+    return null;
+  }
+
+  log.dim(`Preserving user files (${backedUp.length} items).`);
+  return backupDir;
+}
+
+/**
+ * Restore all files from backupDir back into targetDir.
+ */
+function restoreUserFiles(targetDir, backupDir) {
+  if (!backupDir || !fs.existsSync(backupDir)) return;
+
+  function walk(dir) {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else {
+        const rel = path.relative(backupDir, full);
+        const dest = path.join(targetDir, rel);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.cpSync(full, dest, { recursive: false });
+      }
+    }
+  }
+
+  walk(backupDir);
+  log.ok('User files restored');
+}
+
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -226,38 +439,94 @@ async function main() {
   console.log();
 
   // ── 1. Check for an existing installation ────────────────────────────────
+  let backupDir = null;
   if (fs.existsSync(targetDir)) {
-    log.warn(`${targetDir} already exists — it will be replaced.`);
-    fs.rmSync(targetDir, { recursive: true, force: true });
+    if (UPDATE_MODE) {
+      log.info('Upgrading playground (preserving your iterations & registry)...');
+      backupDir = backupUserFiles(targetDir);
+      log.warn(`${targetDir} already exists — it will be replaced once download completes.`);
+    } else if (!process.stdin.isTTY) {
+      // Non-interactive: keep existing reset behavior (clean install).
+      log.warn(`${targetDir} already exists — it will be replaced once download completes.`);
+    } else {
+      console.log(`  Existing playground detected at ${path.relative(projectRoot, targetDir)}/\n`);
+      const choice = await selectMenuArrow([
+        {
+          label: 'Upgrade  — Update playground code, keep your iterations & registry',
+          value: 'upgrade',
+        },
+        {
+          label: 'Reset    — Clean install (removes all your data)',
+          value: 'reset',
+        },
+        {
+          label: 'Cancel   — Exit without changes',
+          value: 'cancel',
+        },
+      ]);
+
+      if (choice === 'cancel') {
+        log.info('Cancelled — no changes were made.');
+        process.exit(0);
+      }
+
+      if (choice === 'upgrade') {
+        backupDir = backupUserFiles(targetDir);
+      }
+
+      log.warn(`${targetDir} already exists — it will be replaced once download completes.`);
+    }
   }
 
   // ── 2. Create a temp working directory ───────────────────────────────────
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'design-playground-'));
   const tarPath = path.join(tmpDir, 'playground.tar.gz');
+  let swapped = false;
 
   try {
-    // ── 3. Download the tarball ─────────────────────────────────────────────
+    // ── 3. Resolve branch HEAD before download ──────────────────────────────
+    log.info(`Resolving ${c.cyan}${branch}${c.reset} HEAD...`);
+    const commitSha = await fetchBranchHeadSha(branch);
+    log.dim(`commit: ${commitSha.slice(0, 7)}`);
+
+    // ── 4. Download the tarball ───────────────────────────────────────────
     log.info(`Downloading ${c.cyan}${branch}${c.reset} from GitHub...`);
     await download(tarballUrl(branch), tarPath);
     log.ok('Downloaded');
 
-    // ── 4. Extract ──────────────────────────────────────────────────────────
+    // ── 5. Extract ──────────────────────────────────────────────────────────
     log.info('Extracting...');
     execSync(`tar -xzf "${tarPath}" -C "${tmpDir}"`, { stdio: 'pipe' });
     log.ok('Extracted');
 
-    // ── 5. Copy files into app/playground/ ─────────────────────────────────
-    log.info('Copying files to app/playground/...');
-    fs.mkdirSync(targetDir, { recursive: true });
-
+    // ── 6. Stage files before touching the live install ─────────────────────
+    const stagedDir = path.join(tmpDir, 'staged-playground');
     const srcDir = path.join(tmpDir, extractedDir(branch));
-    for (const item of fs.readdirSync(srcDir)) {
-      if (SKIP.has(item)) continue;
-      fs.cpSync(path.join(srcDir, item), path.join(targetDir, item), { recursive: true });
-    }
-    log.ok('Files copied');
 
-    // ── 6. Run setup.mjs to install dependencies ────────────────────────────
+    log.info('Staging playground files...');
+    copyPlaygroundSource(srcDir, stagedDir);
+    log.ok('Staged');
+
+    if (backupDir) {
+      log.info('Restoring your iterations, registry, and data into staging...');
+      restoreUserFiles(stagedDir, backupDir);
+    }
+
+    // ── 7. Safe swap — only remove live install once staging is ready ───────
+    log.info('Installing playground files...');
+    swapTargetDir(stagedDir, targetDir);
+    swapped = true;
+    log.ok('Files installed');
+
+    writeVersionSidecar(targetDir, branch, commitSha);
+    log.ok('Version recorded');
+
+    if (backupDir) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+      backupDir = null;
+    }
+
+    // ── 8. Run setup.mjs to install dependencies ────────────────────────────
     console.log();
     log.info('Installing dependencies...\n');
     const result = spawnSync('node', [path.join(targetDir, 'setup.mjs')], {
@@ -267,20 +536,27 @@ async function main() {
 
     if (result.status !== 0) {
       console.log();
-      log.warn(
-        'Setup did not complete cleanly.\n' +
-        '     Run it manually: node app/playground/setup.mjs'
-      );
+      log.error('Setup did not complete cleanly.');
+      log.dim('Run it manually: node app/playground/setup.mjs');
+      process.exit(result.status ?? 1);
     }
   } catch (err) {
+    if (swapped && backupDir && fs.existsSync(backupDir) && fs.existsSync(targetDir)) {
+      restoreUserFiles(targetDir, backupDir);
+    }
     throw err;
   } finally {
-    // ── Cleanup ──────────────────────────────────────────────────────────────
+    if (backupDir && fs.existsSync(backupDir)) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
   console.log();
-  console.log(`  ${c.green}${c.bold}✓ Design Playground installed!${c.reset}`);
+  const doneMsg = UPDATE_MODE
+    ? `${c.green}${c.bold}✓ Design Playground updated!${c.reset}`
+    : `${c.green}${c.bold}✓ Design Playground installed!${c.reset}`;
+  console.log(`  ${doneMsg}`);
   log.dim('Start your dev server and visit /playground');
   console.log();
   process.exit(0);

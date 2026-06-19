@@ -22,6 +22,12 @@ To install from a different branch (e.g. experimental or preview builds), pass t
 npx design-playground@latest -beta
 ```
 
+To upgrade an existing install while keeping your iterations, registry, and data:
+
+```bash
+npx design-playground@latest --update
+```
+
 Then start your dev server and visit **`/playground`**.
 
 ## Requirements
