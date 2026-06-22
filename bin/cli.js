@@ -529,9 +529,10 @@ async function main() {
     // ── 8. Run setup.mjs to install dependencies ────────────────────────────
     console.log();
     log.info('Installing dependencies...\n');
-    const result = spawnSync('node', [path.join(targetDir, 'setup.mjs')], {
+    const result = spawnSync(process.execPath, [path.join(targetDir, 'setup.mjs')], {
       cwd: projectRoot,
       stdio: 'inherit',
+      env: process.env,
     });
 
     if (result.status !== 0) {
